@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>実験①：音響データ通信システム（FSK差動比較・高信頼版）</title>
+<title>実験①：音響データ通信システム（自動キャリブレーション版）</title>
 <style>
   :root { --primary: #0f4c81; --accent: #00a8e8; --bg: #f4f7f9; --card: #ffffff; --border: #d0d7de; }
   body { font-family: "Yu Gothic", "Meiryo", sans-serif; background: var(--bg); color: #222; margin: 0; padding: 16px; line-height: 1.5; }
@@ -36,15 +36,15 @@
 </head>
 <body>
 <div class="container">
-  <h1>実験①：音響データ通信システム（FSK差動比較・高信頼版）</h1>
+  <h1>実験①：音響データ通信システム（自動キャリブレーション版）</h1>
   <div class="card">
     <h2>1. カスタム設定（送受信共通）</h2>
     <div class="grid-2">
       <div>
         <label for="bandSelect">音域（周波数帯）</label>
         <select id="bandSelect">
-          <option value="audible">可聴音（1,500Hz 〜 3,400Hz / FSK方式）</option>
-          <option value="inaudible">非可聴音（16,500Hz 〜 19,500Hz / FSK方式）</option>
+          <option value="audible">可聴音（1,500Hz 〜 3,400Hz / 自動感度補正）</option>
+          <option value="inaudible">非可聴音（16,400Hz 〜 19,400Hz / 自動感度補正）</option>
         </select>
         <label for="channelsInput">同時チャンネル数（和音：1 〜 10）</label>
         <input type="number" id="channelsInput" min="1" max="10" value="2">
@@ -119,23 +119,19 @@ function getFreqConfig() {
   const ch = Math.min(10, Math.max(1, parseInt(channelsInput.value) || 1));
   const durationMs = parseInt(speedRange.value);
   const threshold = parseInt(threshRange.value);
-  let startFreq, pairs = []; // 各チャンネルに [0の周波数, 1の周波数] のペアを割り当て
+  let startFreq, pairs = [];
 
   if (band === 'audible') {
     startFreq = 900;
     const step = Math.floor(1900 / (ch * 2));
     for (let i = 0; i < ch; i++) {
-      const f0 = 1500 + (i * 2) * step;
-      const f1 = 1500 + (i * 2 + 1) * step;
-      pairs.push([f0, f1]);
+      pairs.push([1500 + (i * 2) * step, 1500 + (i * 2 + 1) * step]);
     }
   } else {
     startFreq = 15600;
     const step = Math.floor(3000 / (ch * 2));
     for (let i = 0; i < ch; i++) {
-      const f0 = 16400 + (i * 2) * step;
-      const f1 = 16400 + (i * 2 + 1) * step;
-      pairs.push([f0, f1]);
+      pairs.push([16400 + (i * 2) * step, 16400 + (i * 2 + 1) * step]);
     }
   }
   return { band, ch, durationMs, threshold, startFreq, pairs };
@@ -148,7 +144,7 @@ function updateUI() {
   const bps = (cfg.ch / (cfg.durationMs / 1000)).toFixed(1);
   theoryBpsEl.textContent = `理論速度: ${bps} bps`;
   const lastPair = cfg.pairs[cfg.pairs.length - 1];
-  freqInfoEl.textContent = `開始合図:${cfg.startFreq}Hz / FSKデータ:${cfg.pairs[0][0]}〜${lastPair[1]}Hz`;
+  freqInfoEl.textContent = `合図:${cfg.startFreq}Hz / FSK:${cfg.pairs[0][0]}〜${lastPair[1]}Hz`;
 }
 bandSelect.addEventListener('change', () => {
   threshRange.value = bandSelect.value === 'audible' ? 90 : 55;
@@ -230,7 +226,7 @@ async function startTransmit() {
   const cfg = getFreqConfig();
   const stepSec = cfg.durationMs / 1000;
   const totalSteps = Math.ceil(bits.length / cfg.ch);
-  const estSec = (totalSteps * stepSec).toFixed(1);
+  const estSec = ((totalSteps + 4) * stepSec).toFixed(1);
   document.getElementById('sendMeta').textContent = `送信中: ${packet.length} Bytes (${bits.length} bits) / 約${estSec}秒`;
 
   if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -242,10 +238,16 @@ async function startTransmit() {
   document.getElementById('btnStopSend').style.display = 'block';
 
   const t0 = audioCtx.currentTime + 0.05;
-  // 1. 開始合図音（2ステップ分鳴らして確実に立ち上がりを捉えさせる）
-  scheduleToneAt([cfg.startFreq], t0, stepSec * 2.0);
-  // 2. FSKデータ本体（0でも1でも必ずどちらかの周波数を鳴らすため無音にならない！）
-  const dataStart = t0 + stepSec * 2.5;
+  // 1. 開始合図音（1.5ステップ分）
+  scheduleToneAt([cfg.startFreq], t0, stepSec * 1.5);
+  // 2. 自動感度補正用テスト信号（全0音 → 全1音 を各1ステップずつ発音して弱チャンネルを学習させる）
+  const cal0Start = t0 + stepSec * 2.0;
+  const cal1Start = t0 + stepSec * 3.0;
+  scheduleToneAt(cfg.pairs.map(p => p[0]), cal0Start, stepSec * 0.92);
+  scheduleToneAt(cfg.pairs.map(p => p[1]), cal1Start, stepSec * 0.92);
+
+  // 3. FSKデータ本体
+  const dataStart = t0 + stepSec * 4.0;
   for (let step = 0; step < totalSteps; step++) {
     const activeFreqs = [];
     for (let c = 0; c < cfg.ch; c++) {
@@ -297,7 +299,8 @@ async function startReceive() {
 
   const binSize = audioCtx.sampleRate / analyser.fftSize;
   const freqData = new Uint8Array(analyser.frequencyBinCount);
-  let state = 'WAIT_START', startRiseTime = 0, stepStartTime = 0, receivedBits = [], expectedTotalBits = null, rxStartTime = 0;
+  let state = 'WAIT_START', syncBaseTime = 0, stepStartTime = 0, receivedBits = [], expectedTotalBits = null, rxStartTime = 0;
+  let cal0Peak = new Array(10).fill(1), cal1Peak = new Array(10).fill(1);
   let sum0 = new Array(10).fill(0), sum1 = new Array(10).fill(0), sampleCount = 0, silentSteps = 0;
 
   function getEnergyAt(targetFreq) {
@@ -331,36 +334,45 @@ async function startReceive() {
     const now = performance.now();
     if (state === 'WAIT_START') {
       if (getEnergyAt(cfg.startFreq) > cfg.threshold) {
-        state = 'SYNC_START';
-        startRiseTime = now;
-        stepStartTime = now + cfg.durationMs * 2.5;
-        document.getElementById('recvStatus').textContent = '🔔 開始合図検知！データ開始待機中...';
+        state = 'CALIBRATING';
+        syncBaseTime = now;
+        cal0Peak.fill(10); cal1Peak.fill(10);
+        document.getElementById('recvStatus').textContent = '🔧 弱チャンネルの自動感度補正中...';
       }
-    } else if (state === 'SYNC_START') {
-      if (now >= stepStartTime) {
-        state = 'RECEIVING'; rxStartTime = now;
+    } else if (state === 'CALIBRATING') {
+      const el = now - syncBaseTime;
+      // 2.0〜2.9ステップ目：全0音の最大受信レベルを記録
+      if (el >= cfg.durationMs * 2.1 && el <= cfg.durationMs * 2.85) {
+        for (let c = 0; c < cfg.ch; c++) cal0Peak[c] = Math.max(cal0Peak[c], getEnergyAt(cfg.pairs[c][0]));
+      }
+      // 3.0〜3.9ステップ目：全1音の最大受信レベルを記録
+      if (el >= cfg.durationMs * 3.1 && el <= cfg.durationMs * 3.85) {
+        for (let c = 0; c < cfg.ch; c++) cal1Peak[c] = Math.max(cal1Peak[c], getEnergyAt(cfg.pairs[c][1]));
+      }
+      if (el >= cfg.durationMs * 4.0) {
+        state = 'RECEIVING';
+        stepStartTime = syncBaseTime + cfg.durationMs * 4.0;
+        rxStartTime = stepStartTime;
         sum0.fill(0); sum1.fill(0); sampleCount = 0; silentSteps = 0;
-        document.getElementById('recvStatus').textContent = '📡 FSK同期受信中...';
+        document.getElementById('recvStatus').textContent = '📡 補正完了！データ受信中...';
       }
     } else if (state === 'RECEIVING') {
       const elapsed = now - stepStartTime;
-      // ステップ中央区間(20%〜80%)のエネルギーを積算して比較
       if (elapsed >= cfg.durationMs * 0.2 && elapsed <= cfg.durationMs * 0.8) {
         for (let c = 0; c < cfg.ch; c++) {
-          sum0[c] += getEnergyAt(cfg.pairs[c][0]);
-          sum1[c] += getEnergyAt(cfg.pairs[c][1]);
+          // 学習した基準ピーク値で割り算（正規化）することで弱いチャンネルの感度を自動増幅！
+          sum0[c] += getEnergyAt(cfg.pairs[c][0]) / cal0Peak[c];
+          sum1[c] += getEnergyAt(cfg.pairs[c][1]) / cal1Peak[c];
         }
         sampleCount++;
       }
       if (elapsed >= cfg.durationMs) {
-        let totalEnergy = 0;
+        let rawEnergy = 0;
         for (let c = 0; c < cfg.ch; c++) {
-          totalEnergy += sum0[c] + sum1[c];
-          // FSK相対比較：1の周波数の方が0の周波数より強ければ「1」、そうでなければ「0」
+          rawEnergy += getEnergyAt(cfg.pairs[c][0]) + getEnergyAt(cfg.pairs[c][1]);
           receivedBits.push(sum1[c] > sum0[c] ? 1 : 0);
         }
-        const avgEnergy = sampleCount > 0 ? totalEnergy / (sampleCount * cfg.ch) : 0;
-        if (avgEnergy < cfg.threshold * 0.45 && receivedBits.length >= 48) silentSteps++; else silentSteps = 0;
+        if (rawEnergy / cfg.ch < cfg.threshold * 0.45 && receivedBits.length >= 48) silentSteps++; else silentSteps = 0;
 
         sum0.fill(0); sum1.fill(0); sampleCount = 0;
         stepStartTime += cfg.durationMs;
