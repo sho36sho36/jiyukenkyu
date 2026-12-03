@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>実験①：音響データ通信システム（超安定同期版）</title>
+<title>実験①：音響データ通信システム（倍音ゼロ・高精度同期版）</title>
 <style>
   :root { --primary: #0f4c81; --accent: #00a8e8; --bg: #f4f7f9; --card: #ffffff; --border: #d0d7de; }
   body { font-family: "Yu Gothic", "Meiryo", sans-serif; background: var(--bg); color: #222; margin: 0; padding: 16px; line-height: 1.5; }
@@ -36,15 +36,15 @@
 </head>
 <body>
 <div class="container">
-  <h1>実験①：音響データ通信システム（超安定同期版）</h1>
+  <h1>実験①：音響データ通信システム（倍音ゼロ・高精度同期版）</h1>
   <div class="card">
     <h2>1. カスタム設定（送受信共通）</h2>
     <div class="grid-2">
       <div>
         <label for="bandSelect">音域（周波数帯）</label>
         <select id="bandSelect">
-          <option value="audible">可聴音（1,100Hz 〜 3,800Hz）</option>
-          <option value="inaudible">非可聴音（16,500Hz 〜 19,200Hz）</option>
+          <option value="audible">可聴音（1,650Hz 〜 2,820Hz / 倍音干渉なし）</option>
+          <option value="inaudible">非可聴音（16,800Hz 〜 19,500Hz）</option>
         </select>
         <label for="channelsInput">同時チャンネル数（和音：1 〜 10）</label>
         <input type="number" id="channelsInput" min="1" max="10" value="4">
@@ -52,13 +52,13 @@
       <div>
         <label for="speedRange">音の切り替え速度（1音の時間）: <span id="speedVal">250</span> ms</label>
         <input type="range" id="speedRange" min="50" max="500" step="10" value="250">
-        <label for="threshRange" style="margin-top:8px;">受信マイク感度（しきい値 / 赤線）: <span id="threshVal">110</span></label>
-        <input type="range" id="threshRange" min="20" max="220" step="5" value="110">
+        <label for="threshRange" style="margin-top:8px;">合図検知しきい値（赤線）: <span id="threshVal">100</span></label>
+        <input type="range" id="threshRange" min="20" max="220" step="5" value="100">
       </div>
     </div>
     <div style="margin-top: 8px;">
       <span class="badge" id="theoryBps">理論速度: 16.0 bps</span>
-      <span class="badge" id="freqInfo">合図: 600→850Hz</span>
+      <span class="badge" id="freqInfo">合図: 1200→1350Hz</span>
     </div>
   </div>
   <div class="grid-2">
@@ -111,12 +111,8 @@ const threshVal = document.getElementById('threshVal');
 const theoryBpsEl = document.getElementById('theoryBps');
 const freqInfoEl = document.getElementById('freqInfo');
 
-let inputMode = 'text';
-let audioCtx = null;
-let isTransmitting = false;
-let isReceiving = false;
-let micStream = null;
-let animId = null;
+let inputMode = 'text', audioCtx = null, isTransmitting = false, isReceiving = false;
+let micStream = null, animId = null, scheduledOscs = [], progTimer = null;
 
 function getFreqConfig() {
   const band = bandSelect.value;
@@ -126,14 +122,16 @@ function getFreqConfig() {
   let pre1, pre2, clockFreq, dataFreqs = [];
 
   if (band === 'audible') {
-    pre1 = 550; pre2 = 800; clockFreq = 1050;
-    for (let i = 0; i < ch; i++) dataFreqs.push(1300 + i * 280);
+    // すべて1500Hz〜2820Hz（1オクターブ以内）に収めて2倍音干渉を完全排除
+    pre1 = 1200; pre2 = 1350; clockFreq = 1500;
+    for (let i = 0; i < ch; i++) dataFreqs.push(1650 + i * 130);
   } else {
-    pre1 = 15500; pre2 = 15850; clockFreq = 16200;
-    for (let i = 0; i < ch; i++) dataFreqs.push(16550 + i * 280);
+    pre1 = 15900; pre2 = 16200; clockFreq = 16500;
+    for (let i = 0; i < ch; i++) dataFreqs.push(16800 + i * 300);
   }
   return { band, ch, durationMs, threshold, pre1, pre2, clockFreq, dataFreqs };
 }
+
 function updateUI() {
   const cfg = getFreqConfig();
   speedVal.textContent = cfg.durationMs;
@@ -142,9 +140,8 @@ function updateUI() {
   theoryBpsEl.textContent = `理論速度: ${bps} bps`;
   freqInfoEl.textContent = `合図: ${cfg.pre1}→${cfg.pre2}Hz / データ: ${cfg.dataFreqs[0]}〜${cfg.dataFreqs[cfg.dataFreqs.length-1]}Hz`;
 }
-
 bandSelect.addEventListener('change', () => {
-  threshRange.value = bandSelect.value === 'audible' ? 110 : 65;
+  threshRange.value = bandSelect.value === 'audible' ? 100 : 60;
   updateUI();
 });
 channelsInput.addEventListener('input', updateUI);
@@ -197,70 +194,75 @@ function bitsToBytes(bits) {
   return bytes;
 }
 
+function scheduleToneAt(freqs, startTime, durationSec) {
+  const gain = audioCtx.createGain();
+  const vol = 0.9 / Math.sqrt(freqs.length);
+  gain.gain.setValueAtTime(0.0001, startTime);
+  gain.gain.linearRampToValueAtTime(vol, startTime + 0.008);
+  gain.gain.setValueAtTime(vol, startTime + durationSec - 0.008);
+  gain.gain.linearRampToValueAtTime(0.0001, startTime + durationSec);
+  gain.connect(audioCtx.destination);
+  freqs.forEach(f => {
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(f, startTime);
+    osc.connect(gain);
+    osc.start(startTime);
+    osc.stop(startTime + durationSec);
+    scheduledOscs.push(osc);
+  });
+}
+
 async function startTransmit() {
   const packet = await buildPacketBytes();
   if (!packet) return;
   const bits = bytesToBits(packet);
   const cfg = getFreqConfig();
-  const estSec = ((bits.length / cfg.ch) * (cfg.durationMs / 1000)).toFixed(1);
+  const stepSec = cfg.durationMs / 1000;
+  const totalSteps = Math.ceil(bits.length / cfg.ch);
+  const estSec = (totalSteps * stepSec).toFixed(1);
   document.getElementById('sendMeta').textContent = `送信中: ${packet.length} Bytes (${bits.length} bits) / 約${estSec}秒`;
 
   if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   if (audioCtx.state === 'suspended') await audioCtx.resume();
 
   isTransmitting = true;
+  scheduledOscs = [];
   document.getElementById('btnSend').style.display = 'none';
   document.getElementById('btnStopSend').style.display = 'block';
 
-  // 合図1 → 合図2 → 無音ガード(1ステップ) → データ本体(毎ステップ基準音clockFreqを同時送信)
-  playTone([cfg.pre1], cfg.durationMs * 0.9);
-  await sleep(cfg.durationMs);
-  playTone([cfg.pre2], cfg.durationMs * 0.9);
-  await sleep(cfg.durationMs * 2);
-
-  const totalSteps = Math.ceil(bits.length / cfg.ch);
-  const prog = document.getElementById('sendProgress');
-  prog.max = totalSteps;
-
+  // ハードウェア時計で全ステップを誤差ゼロで事前予約
+  const t0 = audioCtx.currentTime + 0.05;
+  scheduleToneAt([cfg.pre1], t0, stepSec * 0.9);
+  scheduleToneAt([cfg.pre2], t0 + stepSec, stepSec * 0.9);
+  // 2*stepSec 〜 3*stepSec は無音ガード兼ノイズ測定区間
+  const dataStart = t0 + stepSec * 3;
   for (let step = 0; step < totalSteps; step++) {
-    if (!isTransmitting) break;
-    const activeFreqs = [cfg.clockFreq]; // 毎ステップ必ず基準音を鳴らして同期維持
+    const activeFreqs = [cfg.clockFreq];
     for (let c = 0; c < cfg.ch; c++) {
       const bitIdx = step * cfg.ch + c;
       if (bitIdx < bits.length && bits[bitIdx] === 1) activeFreqs.push(cfg.dataFreqs[c]);
     }
-    playTone(activeFreqs, cfg.durationMs * 0.85);
-    prog.value = step + 1;
-    await sleep(cfg.durationMs);
+    scheduleToneAt(activeFreqs, dataStart + step * stepSec, stepSec * 0.85);
   }
-  stopTransmit();
-}
-function playTone(freqs, durationMs) {
-  const now = audioCtx.currentTime;
-  const gain = audioCtx.createGain();
-  const vol = 0.9 / Math.sqrt(freqs.length);
-  gain.gain.setValueAtTime(0.001, now);
-  gain.gain.linearRampToValueAtTime(vol, now + 0.005);
-  gain.gain.setValueAtTime(vol, now + (durationMs / 1000) - 0.005);
-  gain.gain.linearRampToValueAtTime(0.001, now + (durationMs / 1000));
-  gain.connect(audioCtx.destination);
-  freqs.forEach(f => {
-    const osc = audioCtx.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(f, now);
-    osc.connect(gain);
-    osc.start(now);
-    osc.stop(now + durationMs / 1000);
-  });
-}
 
+  const prog = document.getElementById('sendProgress');
+  prog.max = totalSteps;
+  progTimer = setInterval(() => {
+    const elapsed = audioCtx.currentTime - dataStart;
+    const curStep = Math.max(0, Math.min(totalSteps, Math.floor(elapsed / stepSec)));
+    prog.value = curStep;
+    if (audioCtx.currentTime >= dataStart + totalSteps * stepSec + 0.1) stopTransmit();
+  }, 50);
+}
 function stopTransmit() {
   isTransmitting = false;
+  if (progTimer) clearInterval(progTimer);
+  scheduledOscs.forEach(o => { try { o.stop(); } catch(e){} });
+  scheduledOscs = [];
   document.getElementById('btnSend').style.display = 'block';
   document.getElementById('btnStopSend').style.display = 'none';
 }
-
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 async function startReceive() {
   try {
@@ -283,17 +285,15 @@ async function startReceive() {
   document.getElementById('btnStopRecv').style.display = 'block';
   document.getElementById('recvStatus').textContent = '🎧 合図音(1段階目)を待機中...';
 
-  const sampleRate = audioCtx.sampleRate;
-  const binSize = sampleRate / analyser.fftSize;
+  const binSize = audioCtx.sampleRate / analyser.fftSize;
   const freqData = new Uint8Array(analyser.frequencyBinCount);
-
   let state = 'WAIT_PRE1', stepStartTime = 0, receivedBits = [], expectedTotalBits = null, rxStartTime = 0;
-  let stepPeaks = new Array(10).fill(0), silentSteps = 0;
+  let stepPeaks = new Array(10).fill(0), clockPeak = 0, noiseFloor = new Array(10).fill(0), silentSteps = 0;
 
   function getEnergyAt(targetFreq) {
     const centerBin = Math.round(targetFreq / binSize);
     let maxVal = 0;
-    for (let b = centerBin - 2; b <= centerBin + 2; b++) {
+    for (let b = centerBin - 1; b <= centerBin + 1; b++) {
       if (b >= 0 && b < freqData.length && freqData[b] > maxVal) maxVal = freqData[b];
     }
     return maxVal;
@@ -307,13 +307,11 @@ async function startReceive() {
     const cfg = getFreqConfig();
     analyser.getByteFrequencyData(freqData);
 
-    ctx2d.fillStyle = '#111';
-    ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+    ctx2d.fillStyle = '#111'; ctx2d.fillRect(0, 0, canvas.width, canvas.height);
     ctx2d.fillStyle = '#00a8e8';
     const maxBin = Math.min(freqData.length, Math.round(20500 / binSize));
     for (let i = 0; i < 200; i++) {
-      const idx = Math.floor((i / 200) * maxBin);
-      const h = (freqData[idx] / 255) * canvas.height;
+      const h = (freqData[Math.floor((i / 200) * maxBin)] / 255) * canvas.height;
       ctx2d.fillRect(i * 2, canvas.height - h, 1.5, h);
     }
     const thY = canvas.height - (cfg.threshold / 255) * canvas.height;
@@ -324,32 +322,34 @@ async function startReceive() {
     if (state === 'WAIT_PRE1') {
       if (getEnergyAt(cfg.pre1) > cfg.threshold) { state = 'WAIT_PRE2'; stepStartTime = now; document.getElementById('recvStatus').textContent = '🔔 合図1検知！合図2待機中...'; }
     } else if (state === 'WAIT_PRE2') {
-      if (getEnergyAt(cfg.pre2) > cfg.threshold) { state = 'WAIT_DATA_EDGE'; stepStartTime = now; document.getElementById('recvStatus').textContent = '⏳ データ開始エッジ待機中...'; }
-      else if (now - stepStartTime > cfg.durationMs * 2.5) state = 'WAIT_PRE1';
+      if (getEnergyAt(cfg.pre2) > cfg.threshold) {
+        state = 'WAIT_DATA_EDGE'; stepStartTime = now; noiseFloor.fill(0);
+        document.getElementById('recvStatus').textContent = '⏳ 無音区間測定＆データ開始待機中...';
+      } else if (now - stepStartTime > cfg.durationMs * 2.5) state = 'WAIT_PRE1';
     } else if (state === 'WAIT_DATA_EDGE') {
-      // 基準音(clockFreq)が立ち上がった瞬間にゼロズレ同期！
-      if (now - stepStartTime > cfg.durationMs * 1.2 && getEnergyAt(cfg.clockFreq) > cfg.threshold) {
-        state = 'RECEIVING';
-        stepStartTime = now;
-        rxStartTime = now;
-        stepPeaks.fill(0);
-        document.getElementById('recvStatus').textContent = '📡 ゼロズレ同期完了！受信中...';
-      } else if (now - stepStartTime > cfg.durationMs * 4) state = 'WAIT_PRE1';
+      const elapsed = now - stepStartTime;
+      // 無音ガード区間（合図2終了後）で環境ノイズの最大値を学習
+      if (elapsed > cfg.durationMs * 1.1 && elapsed < cfg.durationMs * 1.8) {
+        for (let c = 0; c < cfg.ch; c++) noiseFloor[c] = Math.max(noiseFloor[c], getEnergyAt(cfg.dataFreqs[c]));
+      }
+      if (elapsed > cfg.durationMs * 1.2 && getEnergyAt(cfg.clockFreq) > cfg.threshold) {
+        state = 'RECEIVING'; stepStartTime = now; rxStartTime = now; stepPeaks.fill(0); clockPeak = 0;
+        document.getElementById('recvStatus').textContent = '📡 同期完了！データ受信中...';
+      } else if (elapsed > cfg.durationMs * 4) state = 'WAIT_PRE1';
     } else if (state === 'RECEIVING') {
       const elapsed = now - stepStartTime;
-      // ステップ中央区間(20%〜75%)の最大値を記録
-      if (elapsed >= cfg.durationMs * 0.2 && elapsed <= cfg.durationMs * 0.75) {
-        for (let c = 0; c < cfg.ch; c++) {
-          const e = getEnergyAt(cfg.dataFreqs[c]);
-          if (e > stepPeaks[c]) stepPeaks[c] = e;
-        }
+      if (elapsed >= cfg.durationMs * 0.25 && elapsed <= cfg.durationMs * 0.75) {
+        clockPeak = Math.max(clockPeak, getEnergyAt(cfg.clockFreq));
+        for (let c = 0; c < cfg.ch; c++) stepPeaks[c] = Math.max(stepPeaks[c], getEnergyAt(cfg.dataFreqs[c]));
       }
       if (elapsed >= cfg.durationMs) {
-        const clkActive = getEnergyAt(cfg.clockFreq) > cfg.threshold * 0.7;
-        for (let c = 0; c < cfg.ch; c++) receivedBits.push(stepPeaks[c] > cfg.threshold ? 1 : 0);
-        stepPeaks.fill(0);
-        stepStartTime += cfg.durationMs;
-
+        const clkActive = clockPeak > cfg.threshold * 0.6;
+        for (let c = 0; c < cfg.ch; c++) {
+          // 環境ノイズ+25以上 かつ 基準クロック音の40%以上の強さがあれば「1」と判定
+          const isOne = (stepPeaks[c] > noiseFloor[c] + 25) && (stepPeaks[c] > clockPeak * 0.4);
+          receivedBits.push(isOne ? 1 : 0);
+        }
+        stepPeaks.fill(0); clockPeak = 0; stepStartTime += cfg.durationMs;
         if (!clkActive && receivedBits.length > 16) silentSteps++; else silentSteps = 0;
 
         if (expectedTotalBits === null && receivedBits.length >= 64) {
