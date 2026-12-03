@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>実験①：音響データ通信システム（倍音ゼロ・高精度同期版）</title>
+<title>実験①：音響データ通信システム（完全クロック同期版）</title>
 <style>
   :root { --primary: #0f4c81; --accent: #00a8e8; --bg: #f4f7f9; --card: #ffffff; --border: #d0d7de; }
   body { font-family: "Yu Gothic", "Meiryo", sans-serif; background: var(--bg); color: #222; margin: 0; padding: 16px; line-height: 1.5; }
@@ -36,7 +36,7 @@
 </head>
 <body>
 <div class="container">
-  <h1>実験①：音響データ通信システム（倍音ゼロ・高精度同期版）</h1>
+  <h1>実験①：音響データ通信システム（完全クロック同期版）</h1>
   <div class="card">
     <h2>1. カスタム設定（送受信共通）</h2>
     <div class="grid-2">
@@ -52,13 +52,13 @@
       <div>
         <label for="speedRange">音の切り替え速度（1音の時間）: <span id="speedVal">250</span> ms</label>
         <input type="range" id="speedRange" min="50" max="500" step="10" value="250">
-        <label for="threshRange" style="margin-top:8px;">合図検知しきい値（赤線）: <span id="threshVal">100</span></label>
+        <label for="threshRange" style="margin-top:8px;">受信感度しきい値（赤線）: <span id="threshVal">100</span></label>
         <input type="range" id="threshRange" min="20" max="220" step="5" value="100">
       </div>
     </div>
     <div style="margin-top: 8px;">
       <span class="badge" id="theoryBps">理論速度: 16.0 bps</span>
-      <span class="badge" id="freqInfo">合図: 1200→1350Hz</span>
+      <span class="badge" id="freqInfo">合図: 1200Hz / クロック: 1450Hz</span>
     </div>
   </div>
   <div class="grid-2">
@@ -119,17 +119,16 @@ function getFreqConfig() {
   const ch = Math.min(10, Math.max(1, parseInt(channelsInput.value) || 1));
   const durationMs = parseInt(speedRange.value);
   const threshold = parseInt(threshRange.value);
-  let pre1, pre2, clockFreq, dataFreqs = [];
+  let startFreq, clockFreq, endFreq, dataFreqs = [];
 
   if (band === 'audible') {
-    // すべて1500Hz〜2820Hz（1オクターブ以内）に収めて2倍音干渉を完全排除
-    pre1 = 1200; pre2 = 1350; clockFreq = 1500;
-    for (let i = 0; i < ch; i++) dataFreqs.push(1650 + i * 130);
+    startFreq = 1150; endFreq = 1300; clockFreq = 1480;
+    for (let i = 0; i < ch; i++) dataFreqs.push(1660 + i * 130);
   } else {
-    pre1 = 15900; pre2 = 16200; clockFreq = 16500;
+    startFreq = 15800; endFreq = 16100; clockFreq = 16450;
     for (let i = 0; i < ch; i++) dataFreqs.push(16800 + i * 300);
   }
-  return { band, ch, durationMs, threshold, pre1, pre2, clockFreq, dataFreqs };
+  return { band, ch, durationMs, threshold, startFreq, endFreq, clockFreq, dataFreqs };
 }
 
 function updateUI() {
@@ -138,7 +137,7 @@ function updateUI() {
   threshVal.textContent = cfg.threshold;
   const bps = (cfg.ch / (cfg.durationMs / 1000)).toFixed(1);
   theoryBpsEl.textContent = `理論速度: ${bps} bps`;
-  freqInfoEl.textContent = `合図: ${cfg.pre1}→${cfg.pre2}Hz / データ: ${cfg.dataFreqs[0]}〜${cfg.dataFreqs[cfg.dataFreqs.length-1]}Hz`;
+  freqInfoEl.textContent = `開始:${cfg.startFreq}Hz / 同期:${cfg.clockFreq}Hz / 終了:${cfg.endFreq}Hz`;
 }
 bandSelect.addEventListener('change', () => {
   threshRange.value = bandSelect.value === 'audible' ? 100 : 60;
@@ -198,8 +197,8 @@ function scheduleToneAt(freqs, startTime, durationSec) {
   const gain = audioCtx.createGain();
   const vol = 0.9 / Math.sqrt(freqs.length);
   gain.gain.setValueAtTime(0.0001, startTime);
-  gain.gain.linearRampToValueAtTime(vol, startTime + 0.008);
-  gain.gain.setValueAtTime(vol, startTime + durationSec - 0.008);
+  gain.gain.linearRampToValueAtTime(vol, startTime + 0.006);
+  gain.gain.setValueAtTime(vol, startTime + durationSec - 0.006);
   gain.gain.linearRampToValueAtTime(0.0001, startTime + durationSec);
   gain.connect(audioCtx.destination);
   freqs.forEach(f => {
@@ -231,28 +230,30 @@ async function startTransmit() {
   document.getElementById('btnSend').style.display = 'none';
   document.getElementById('btnStopSend').style.display = 'block';
 
-  // ハードウェア時計で全ステップを誤差ゼロで事前予約
   const t0 = audioCtx.currentTime + 0.05;
-  scheduleToneAt([cfg.pre1], t0, stepSec * 0.9);
-  scheduleToneAt([cfg.pre2], t0 + stepSec, stepSec * 0.9);
-  // 2*stepSec 〜 3*stepSec は無音ガード兼ノイズ測定区間
-  const dataStart = t0 + stepSec * 3;
+  // 1. 開始合図音（startFreq）
+  scheduleToneAt([cfg.startFreq], t0, stepSec * 1.5);
+  // 2. データ本体（偶数ステップ=clockFreqあり, 奇数ステップ=clockFreqなしで毎回クロック変化を作る）
+  const dataStart = t0 + stepSec * 2.0;
   for (let step = 0; step < totalSteps; step++) {
-    const activeFreqs = [cfg.clockFreq];
+    const activeFreqs = [];
+    if (step % 2 === 0) activeFreqs.push(cfg.clockFreq);
     for (let c = 0; c < cfg.ch; c++) {
       const bitIdx = step * cfg.ch + c;
       if (bitIdx < bits.length && bits[bitIdx] === 1) activeFreqs.push(cfg.dataFreqs[c]);
     }
-    scheduleToneAt(activeFreqs, dataStart + step * stepSec, stepSec * 0.85);
+    if (activeFreqs.length > 0) scheduleToneAt(activeFreqs, dataStart + step * stepSec, stepSec * 0.9);
   }
+  // 3. 終了合図音（endFreq）
+  const endStart = dataStart + totalSteps * stepSec;
+  scheduleToneAt([cfg.endFreq], endStart, stepSec * 1.5);
 
   const prog = document.getElementById('sendProgress');
   prog.max = totalSteps;
   progTimer = setInterval(() => {
     const elapsed = audioCtx.currentTime - dataStart;
-    const curStep = Math.max(0, Math.min(totalSteps, Math.floor(elapsed / stepSec)));
-    prog.value = curStep;
-    if (audioCtx.currentTime >= dataStart + totalSteps * stepSec + 0.1) stopTransmit();
+    prog.value = Math.max(0, Math.min(totalSteps, Math.floor(elapsed / stepSec)));
+    if (audioCtx.currentTime >= endStart + stepSec * 1.5) stopTransmit();
   }, 50);
 }
 function stopTransmit() {
@@ -276,19 +277,19 @@ async function startReceive() {
 
   const source = audioCtx.createMediaStreamSource(micStream);
   const analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 4096;
-  analyser.smoothingTimeConstant = 0.05;
+  analyser.fftSize = 2048;
+  analyser.smoothingTimeConstant = 0.0;
   source.connect(analyser);
 
   isReceiving = true;
   document.getElementById('btnRecv').style.display = 'none';
   document.getElementById('btnStopRecv').style.display = 'block';
-  document.getElementById('recvStatus').textContent = '🎧 合図音(1段階目)を待機中...';
+  document.getElementById('recvStatus').textContent = '🎧 開始合図音(1150Hz)を待機中...';
 
   const binSize = audioCtx.sampleRate / analyser.fftSize;
   const freqData = new Uint8Array(analyser.frequencyBinCount);
-  let state = 'WAIT_PRE1', stepStartTime = 0, receivedBits = [], expectedTotalBits = null, rxStartTime = 0;
-  let stepPeaks = new Array(10).fill(0), clockPeak = 0, noiseFloor = new Array(10).fill(0), silentSteps = 0;
+  let state = 'WAIT_START', receivedBits = [], rxStartTime = 0;
+  let expectedClockState = true, stepLockTime = 0, stepPeaks = new Array(10).fill(0), capturedThisStep = false;
 
   function getEnergyAt(targetFreq) {
     const centerBin = Math.round(targetFreq / binSize);
@@ -319,52 +320,50 @@ async function startReceive() {
     ctx2d.beginPath(); ctx2d.moveTo(0, thY); ctx2d.lineTo(canvas.width, thY); ctx2d.stroke();
 
     const now = performance.now();
-    if (state === 'WAIT_PRE1') {
-      if (getEnergyAt(cfg.pre1) > cfg.threshold) { state = 'WAIT_PRE2'; stepStartTime = now; document.getElementById('recvStatus').textContent = '🔔 合図1検知！合図2待機中...'; }
-    } else if (state === 'WAIT_PRE2') {
-      if (getEnergyAt(cfg.pre2) > cfg.threshold) {
-        state = 'WAIT_DATA_EDGE'; stepStartTime = now; noiseFloor.fill(0);
-        document.getElementById('recvStatus').textContent = '⏳ 無音区間測定＆データ開始待機中...';
-      } else if (now - stepStartTime > cfg.durationMs * 2.5) state = 'WAIT_PRE1';
-    } else if (state === 'WAIT_DATA_EDGE') {
-      const elapsed = now - stepStartTime;
-      // 無音ガード区間（合図2終了後）で環境ノイズの最大値を学習
-      if (elapsed > cfg.durationMs * 1.1 && elapsed < cfg.durationMs * 1.8) {
-        for (let c = 0; c < cfg.ch; c++) noiseFloor[c] = Math.max(noiseFloor[c], getEnergyAt(cfg.dataFreqs[c]));
+    if (state === 'WAIT_START') {
+      if (getEnergyAt(cfg.startFreq) > cfg.threshold) {
+        state = 'WAIT_FIRST_CLOCK';
+        document.getElementById('recvStatus').textContent = '🔔 開始合図検知！データ待ち...';
       }
-      if (elapsed > cfg.durationMs * 1.2 && getEnergyAt(cfg.clockFreq) > cfg.threshold) {
-        state = 'RECEIVING'; stepStartTime = now; rxStartTime = now; stepPeaks.fill(0); clockPeak = 0;
-        document.getElementById('recvStatus').textContent = '📡 同期完了！データ受信中...';
-      } else if (elapsed > cfg.durationMs * 4) state = 'WAIT_PRE1';
+    } else if (state === 'WAIT_FIRST_CLOCK') {
+      if (getEnergyAt(cfg.clockFreq) > cfg.threshold) {
+        state = 'RECEIVING';
+        rxStartTime = now;
+        stepLockTime = now;
+        expectedClockState = true;
+        stepPeaks.fill(0);
+        capturedThisStep = false;
+        document.getElementById('recvStatus').textContent = '📡 クロック同期ロック！受信中...';
+      }
     } else if (state === 'RECEIVING') {
-      const elapsed = now - stepStartTime;
-      if (elapsed >= cfg.durationMs * 0.25 && elapsed <= cfg.durationMs * 0.75) {
-        clockPeak = Math.max(clockPeak, getEnergyAt(cfg.clockFreq));
-        for (let c = 0; c < cfg.ch; c++) stepPeaks[c] = Math.max(stepPeaks[c], getEnergyAt(cfg.dataFreqs[c]));
+      if (getEnergyAt(cfg.endFreq) > cfg.threshold && receivedBits.length >= 48) {
+        finishReceive(receivedBits, (now - rxStartTime) / 1000);
+        return;
       }
-      if (elapsed >= cfg.durationMs) {
-        const clkActive = clockPeak > cfg.threshold * 0.6;
-        for (let c = 0; c < cfg.ch; c++) {
-          // 環境ノイズ+25以上 かつ 基準クロック音の40%以上の強さがあれば「1」と判定
-          const isOne = (stepPeaks[c] > noiseFloor[c] + 25) && (stepPeaks[c] > clockPeak * 0.4);
-          receivedBits.push(isOne ? 1 : 0);
-        }
-        stepPeaks.fill(0); clockPeak = 0; stepStartTime += cfg.durationMs;
-        if (!clkActive && receivedBits.length > 16) silentSteps++; else silentSteps = 0;
 
-        if (expectedTotalBits === null && receivedBits.length >= 64) {
-          const tmpBytes = bitsToBytes(receivedBits);
-          const mimeLen = tmpBytes[1];
-          if (mimeLen > 0 && mimeLen < 40 && tmpBytes.length >= 2 + mimeLen + 4) {
-            const payloadLen = new DataView(tmpBytes.buffer).getUint32(2 + mimeLen, false);
-            if (payloadLen > 0 && payloadLen < 5000000) expectedTotalBits = (2 + mimeLen + 4 + payloadLen) * 8;
-          }
+      const clkOn = getEnergyAt(cfg.clockFreq) > cfg.threshold * 0.85;
+      const elapsed = now - stepLockTime;
+
+      // 次のステップへのクロック切り替わり（ON→OFF または OFF→ON）を検出したら即座に時計を補正
+      if (elapsed > cfg.durationMs * 0.65 && clkOn !== expectedClockState) {
+        if (!capturedThisStep) {
+          for (let c = 0; c < cfg.ch; c++) receivedBits.push(stepPeaks[c] > cfg.threshold * 0.8 ? 1 : 0);
         }
-        document.getElementById('recvStatus').textContent = `📥 受信中: ${receivedBits.length} bits` + (expectedTotalBits ? ` / ${expectedTotalBits} bits` : '');
-        if ((expectedTotalBits !== null && receivedBits.length >= expectedTotalBits) || silentSteps >= 2 || (now - rxStartTime > 25000)) {
-          finishReceive(receivedBits, (now - rxStartTime) / 1000);
-          return;
-        }
+        expectedClockState = clkOn;
+        stepLockTime = now;
+        stepPeaks.fill(0);
+        capturedThisStep = false;
+        document.getElementById('recvStatus').textContent = `📥 受信中: ${receivedBits.length} bits`;
+      } else if (elapsed >= cfg.durationMs * 1.05 && !capturedThisStep) {
+        // クロック変化が鈍い場合のフォールバック確定
+        for (let c = 0; c < cfg.ch; c++) receivedBits.push(stepPeaks[c] > cfg.threshold * 0.8 ? 1 : 0);
+        expectedClockState = !expectedClockState;
+        stepLockTime += cfg.durationMs;
+        stepPeaks.fill(0);
+        capturedThisStep = true;
+        document.getElementById('recvStatus').textContent = `📥 受信中: ${receivedBits.length} bits`;
+      } else if (elapsed >= cfg.durationMs * 0.15 && elapsed <= cfg.durationMs * 0.75) {
+        for (let c = 0; c < cfg.ch; c++) stepPeaks[c] = Math.max(stepPeaks[c], getEnergyAt(cfg.dataFreqs[c]));
       }
     }
     animId = requestAnimationFrame(loop);
@@ -374,7 +373,7 @@ async function startReceive() {
 
 async function finishReceive(rxBits, elapsedSec) {
   stopReceive();
-  document.getElementById('recvStatus').textContent = '✅ 受信完了！';
+  document.getElementById('recvStatus').textContent = '✅ 終了合図検知！受信完了しました';
   const rxBytes = bitsToBytes(rxBits);
   const typeCode = rxBytes[0], mimeLen = rxBytes[1];
   const previewEl = document.getElementById('previewArea');
@@ -388,7 +387,7 @@ async function finishReceive(rxBits, elapsedSec) {
     else if (typeCode === 3) previewEl.innerHTML = `<video src="${URL.createObjectURL(new Blob([payload], { type: mime }))}" controls></video>`;
     else previewEl.textContent = new TextDecoder().decode(rxBytes);
   } catch (e) {
-    previewEl.textContent = '復元テキスト(生データ): ' + new TextDecoder().decode(rxBytes);
+    previewEl.textContent = '復元テキスト: ' + new TextDecoder().decode(rxBytes);
   }
 
   const refPacket = await buildPacketBytes();
