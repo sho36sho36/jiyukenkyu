@@ -111,45 +111,92 @@ const threshVal = document.getElementById('threshVal');
 const theoryBpsEl = document.getElementById('theoryBps');
 const freqInfoEl = document.getElementById('freqInfo');
 
-let inputMode = 'text', audioCtx = null, isTransmitting = false, isReceiving = false;
-let micStream = null, animId = null, scheduledOscs = [], progTimer = null;
+let inputMode = 'text';
+let audioCtx = null;
+let isTransmitting = false;
+let isReceiving = false;
+
+let micStream = null;
+let animId = null;
+let scheduledOscs = [];
+let progTimer = null;
+
+// 送信時に一度に先の音を予約しすぎないための設定
+const SCHEDULE_AHEAD_SEC = 0.6;
+const SCHEDULE_INTERVAL_MS = 100;
+
+// 受信を開始してからの最大時間。ミリ秒単位。
+const MAX_RECEIVE_MS = 30 * 60 * 1000;
+
+// 送信状態
+let transmitBits = null;
+let transmitConfig = null;
+let transmitStepSec = 0;
+let transmitDataStart = 0;
+let transmitTotalSteps = 0;
+let transmitNextStep = 0;
+let transmitEndTime = 0;
 
 function getFreqConfig() {
   const band = bandSelect.value;
-  const ch = Math.min(10, Math.max(1, parseInt(channelsInput.value) || 1));
-  const durationMs = parseInt(speedRange.value);
-  const threshold = parseInt(threshRange.value);
-  let startFreq, pairs = [];
+  const ch = Math.min(10, Math.max(1, parseInt(channelsInput.value, 10) || 1));
+  const durationMs = parseInt(speedRange.value, 10);
+  const threshold = parseInt(threshRange.value, 10);
+
+  let startFreq;
+  const pairs = [];
 
   if (band === 'audible') {
     startFreq = 900;
     const step = Math.floor(1900 / (ch * 2));
+
     for (let i = 0; i < ch; i++) {
-      pairs.push([1500 + (i * 2) * step, 1500 + (i * 2 + 1) * step]);
+      pairs.push([
+        1500 + (i * 2) * step,
+        1500 + (i * 2 + 1) * step
+      ]);
     }
   } else {
     startFreq = 15600;
     const step = Math.floor(3000 / (ch * 2));
+
     for (let i = 0; i < ch; i++) {
-      pairs.push([16400 + (i * 2) * step, 16400 + (i * 2 + 1) * step]);
+      pairs.push([
+        16400 + (i * 2) * step,
+        16400 + (i * 2 + 1) * step
+      ]);
     }
   }
-  return { band, ch, durationMs, threshold, startFreq, pairs };
+
+  return {
+    band,
+    ch,
+    durationMs,
+    threshold,
+    startFreq,
+    pairs
+  };
 }
 
 function updateUI() {
   const cfg = getFreqConfig();
+
   speedVal.textContent = cfg.durationMs;
   threshVal.textContent = cfg.threshold;
+
   const bps = (cfg.ch / (cfg.durationMs / 1000)).toFixed(1);
   theoryBpsEl.textContent = `理論速度: ${bps} bps`;
+
   const lastPair = cfg.pairs[cfg.pairs.length - 1];
-  freqInfoEl.textContent = `合図:${cfg.startFreq}Hz / FSK:${cfg.pairs[0][0]}〜${lastPair[1]}Hz`;
+  freqInfoEl.textContent =
+    `合図:${cfg.startFreq}Hz / FSK:${cfg.pairs[0][0]}〜${lastPair[1]}Hz`;
 }
+
 bandSelect.addEventListener('change', () => {
   threshRange.value = bandSelect.value === 'audible' ? 90 : 55;
   updateUI();
 });
+
 channelsInput.addEventListener('input', updateUI);
 speedRange.addEventListener('input', updateUI);
 threshRange.addEventListener('input', updateUI);
@@ -157,284 +204,761 @@ updateUI();
 
 function switchMode(mode, btn) {
   inputMode = mode;
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+
+  document.querySelectorAll('.tab-btn').forEach(button => {
+    button.classList.remove('active');
+  });
+
   btn.classList.add('active');
-  document.getElementById('textInputBox').style.display = mode === 'text' ? 'block' : 'none';
-  document.getElementById('fileInputBox').style.display = mode === 'file' ? 'block' : 'none';
+
+  document.getElementById('textInputBox').style.display =
+    mode === 'text' ? 'block' : 'none';
+  document.getElementById('fileInputBox').style.display =
+    mode === 'file' ? 'block' : 'none';
 }
 
 async function buildPacketBytes() {
-  let typeCode = 1, mime = 'text/plain', payloadBytes;
+  let typeCode = 1;
+  let mime = 'text/plain';
+  let payloadBytes;
+
   if (inputMode === 'text') {
-    payloadBytes = new TextEncoder().encode(document.getElementById('sendText').value);
+    payloadBytes = new TextEncoder().encode(
+      document.getElementById('sendText').value
+    );
   } else {
     const file = document.getElementById('sendFile').files[0];
-    if (!file) { alert('ファイルを選択してください'); return null; }
+
+    if (!file) {
+      alert('ファイルを選択してください');
+      return null;
+    }
+
     mime = file.type || 'application/octet-stream';
-    typeCode = mime.startsWith('image/') ? 2 : mime.startsWith('video/') ? 3 : 4;
-    payloadBytes = new Uint8Array(await file.arrayBuffer());
+
+    if (mime.startsWith('image/')) {
+      typeCode = 2;
+    } else if (mime.startsWith('video/')) {
+      typeCode = 3;
+    } else {
+      typeCode = 4;
+    }
+
+    try {
+      payloadBytes = new Uint8Array(await file.arrayBuffer());
+    } catch (error) {
+      alert('ファイルを読み込めませんでした: ' + error.message);
+      return null;
+    }
   }
+
   const mimeBytes = new TextEncoder().encode(mime);
-  const packet = new Uint8Array(1 + 1 + mimeBytes.length + 4 + payloadBytes.length);
+
+  if (mimeBytes.length > 255) {
+    alert('ファイル形式の情報が長すぎます');
+    return null;
+  }
+
+  const packet = new Uint8Array(
+    1 + 1 + mimeBytes.length + 4 + payloadBytes.length
+  );
+
   packet[0] = typeCode;
   packet[1] = mimeBytes.length;
   packet.set(mimeBytes, 2);
-  new DataView(packet.buffer).setUint32(2 + mimeBytes.length, payloadBytes.length, false);
+
+  new DataView(packet.buffer).setUint32(
+    2 + mimeBytes.length,
+    payloadBytes.length,
+    false
+  );
+
   packet.set(payloadBytes, 2 + mimeBytes.length + 4);
   return packet;
 }
 
 function bytesToBits(bytes) {
   const bits = [];
-  for (let b of bytes) for (let i = 7; i >= 0; i--) bits.push((b >> i) & 1);
+
+  for (const byte of bytes) {
+    for (let bit = 7; bit >= 0; bit--) {
+      bits.push((byte >> bit) & 1);
+    }
+  }
+
   return bits;
 }
 
 function bitsToBytes(bits) {
   const bytes = new Uint8Array(Math.floor(bits.length / 8));
+
   for (let i = 0; i < bytes.length; i++) {
-    let val = 0;
-    for (let b = 0; b < 8; b++) val = (val << 1) | (bits[i * 8 + b] || 0);
-    bytes[i] = val;
+    let value = 0;
+
+    for (let bit = 0; bit < 8; bit++) {
+      value = (value << 1) | (bits[i * 8 + bit] || 0);
+    }
+
+    bytes[i] = value;
   }
+
   return bytes;
 }
 
 function scheduleToneAt(freqs, startTime, durationSec) {
+  if (!audioCtx || freqs.length === 0) return;
+
   const gain = audioCtx.createGain();
-  const vol = 0.95 / Math.sqrt(freqs.length);
+  const volume = 0.95 / Math.sqrt(freqs.length);
+
   gain.gain.setValueAtTime(0.0001, startTime);
-  gain.gain.linearRampToValueAtTime(vol, startTime + 0.008);
-  gain.gain.setValueAtTime(vol, startTime + durationSec - 0.008);
+  gain.gain.linearRampToValueAtTime(volume, startTime + 0.008);
+  gain.gain.setValueAtTime(volume, startTime + durationSec - 0.008);
   gain.gain.linearRampToValueAtTime(0.0001, startTime + durationSec);
+
   gain.connect(audioCtx.destination);
-  freqs.forEach(f => {
-    const osc = audioCtx.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(f, startTime);
-    osc.connect(gain);
-    osc.start(startTime);
-    osc.stop(startTime + durationSec);
-    scheduledOscs.push(osc);
+
+  freqs.forEach(frequency => {
+    const oscillator = audioCtx.createOscillator();
+
+    oscillator.type = 'sine';
+    oscillator.frequency.setValueAtTime(frequency, startTime);
+    oscillator.connect(gain);
+
+    oscillator.onended = () => {
+      try {
+        oscillator.disconnect();
+      } catch (error) {
+        // すでに切断されていれば何もしない
+      }
+
+      const index = scheduledOscs.indexOf(oscillator);
+      if (index !== -1) scheduledOscs.splice(index, 1);
+    };
+
+    oscillator.start(startTime);
+    oscillator.stop(startTime + durationSec);
+    scheduledOscs.push(oscillator);
   });
+
+  const disconnectDelay = Math.max(
+    0,
+    (startTime + durationSec - audioCtx.currentTime) * 1000 + 100
+  );
+
+  window.setTimeout(() => {
+    try {
+      gain.disconnect();
+    } catch (error) {
+      // すでに切断されていれば何もしない
+    }
+  }, disconnectDelay);
+}
+
+function scheduleTransmitChunk() {
+  if (!isTransmitting || !audioCtx || !transmitBits) return;
+
+  const now = audioCtx.currentTime;
+  const scheduleUntil = now + SCHEDULE_AHEAD_SEC;
+
+  while (
+    transmitNextStep < transmitTotalSteps &&
+    transmitDataStart + transmitNextStep * transmitStepSec < scheduleUntil
+  ) {
+    const step = transmitNextStep;
+    const activeFrequencies = [];
+
+    for (let channel = 0; channel < transmitConfig.ch; channel++) {
+      const bitIndex = step * transmitConfig.ch + channel;
+      const bitValue =
+        bitIndex < transmitBits.length ? transmitBits[bitIndex] : 0;
+
+      activeFrequencies.push(
+        transmitConfig.pairs[channel][bitValue]
+      );
+    }
+
+    const startTime = transmitDataStart + step * transmitStepSec;
+    scheduleToneAt(
+      activeFrequencies,
+      startTime,
+      transmitStepSec * 0.92
+    );
+
+    transmitNextStep++;
+  }
+
+  const progress = document.getElementById('sendProgress');
+  progress.value = Math.min(
+    transmitTotalSteps,
+    Math.max(
+      0,
+      Math.floor((now - transmitDataStart) / transmitStepSec)
+    )
+  );
+
+  if (
+    transmitNextStep >= transmitTotalSteps &&
+    now >= transmitEndTime + 0.1
+  ) {
+    stopTransmit(true);
+  }
 }
 
 async function startTransmit() {
+  if (isTransmitting) return;
+
   const packet = await buildPacketBytes();
   if (!packet) return;
-  const bits = bytesToBits(packet);
-  const cfg = getFreqConfig();
-  const stepSec = cfg.durationMs / 1000;
-  const totalSteps = Math.ceil(bits.length / cfg.ch);
-  const estSec = ((totalSteps + 4) * stepSec).toFixed(1);
-  document.getElementById('sendMeta').textContent = `送信中: ${packet.length} Bytes (${bits.length} bits) / 約${estSec}秒`;
 
-  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  if (audioCtx.state === 'suspended') await audioCtx.resume();
+  const cfg = getFreqConfig();
+  const totalBits = packet.length * 8;
+  const totalSteps = Math.ceil(totalBits / cfg.ch);
+  const stepSec = cfg.durationMs / 1000;
+  const estimatedSeconds = (totalSteps + 4) * stepSec;
+
+  // 極端に長い送信を誤って開始しないための確認
+  if (estimatedSeconds > 10 * 60) {
+    const minutes = Math.ceil(estimatedSeconds / 60);
+    const proceed = confirm(
+      `このデータの送信には約${minutes}分かかる見込みです。続けますか？`
+    );
+
+    if (!proceed) return;
+  }
+
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume();
+  }
+
+  transmitBits = bytesToBits(packet);
+  transmitConfig = cfg;
+  transmitStepSec = stepSec;
+  transmitTotalSteps = Math.ceil(transmitBits.length / cfg.ch);
+  transmitNextStep = 0;
+
+  const startTime = audioCtx.currentTime + 0.05;
+
+  // 開始合図音
+  scheduleToneAt(
+    [cfg.startFreq],
+    startTime,
+    transmitStepSec * 1.5
+  );
+
+  // 自動感度補正用の全0音・全1音
+  scheduleToneAt(
+    cfg.pairs.map(pair => pair[0]),
+    startTime + transmitStepSec * 2,
+    transmitStepSec * 0.92
+  );
+
+  scheduleToneAt(
+    cfg.pairs.map(pair => pair[1]),
+    startTime + transmitStepSec * 3,
+    transmitStepSec * 0.92
+  );
+
+  transmitDataStart = startTime + transmitStepSec * 4;
+  transmitEndTime =
+    transmitDataStart + transmitTotalSteps * transmitStepSec;
 
   isTransmitting = true;
-  scheduledOscs = [];
+
+  document.getElementById('sendMeta').textContent =
+    `送信中: ${packet.length} Bytes / 約${Math.ceil(estimatedSeconds)}秒`;
+
   document.getElementById('btnSend').style.display = 'none';
   document.getElementById('btnStopSend').style.display = 'block';
 
-  const t0 = audioCtx.currentTime + 0.05;
-  // 1. 開始合図音（1.5ステップ分）
-  scheduleToneAt([cfg.startFreq], t0, stepSec * 1.5);
-  // 2. 自動感度補正用テスト信号（全0音 → 全1音 を各1ステップずつ発音して弱チャンネルを学習させる）
-  const cal0Start = t0 + stepSec * 2.0;
-  const cal1Start = t0 + stepSec * 3.0;
-  scheduleToneAt(cfg.pairs.map(p => p[0]), cal0Start, stepSec * 0.92);
-  scheduleToneAt(cfg.pairs.map(p => p[1]), cal1Start, stepSec * 0.92);
+  const progress = document.getElementById('sendProgress');
+  progress.max = transmitTotalSteps;
+  progress.value = 0;
 
-  // 3. FSKデータ本体
-  const dataStart = t0 + stepSec * 4.0;
-  for (let step = 0; step < totalSteps; step++) {
-    const activeFreqs = [];
-    for (let c = 0; c < cfg.ch; c++) {
-      const bitIdx = step * cfg.ch + c;
-      const bitVal = (bitIdx < bits.length) ? bits[bitIdx] : 0;
-      activeFreqs.push(cfg.pairs[c][bitVal]);
-    }
-    scheduleToneAt(activeFreqs, dataStart + step * stepSec, stepSec * 0.92);
+  if (progTimer) {
+    clearInterval(progTimer);
   }
-  const totalEnd = dataStart + totalSteps * stepSec;
 
-  const prog = document.getElementById('sendProgress');
-  prog.max = totalSteps;
-  progTimer = setInterval(() => {
-    const elapsed = audioCtx.currentTime - dataStart;
-    prog.value = Math.max(0, Math.min(totalSteps, Math.floor(elapsed / stepSec)));
-    if (audioCtx.currentTime >= totalEnd + 0.1) stopTransmit();
-  }, 50);
+  progTimer = setInterval(
+    scheduleTransmitChunk,
+    SCHEDULE_INTERVAL_MS
+  );
+
+  scheduleTransmitChunk();
 }
-function stopTransmit() {
+
+function stopTransmit(completed = false) {
+  const wasTransmitting = isTransmitting;
   isTransmitting = false;
-  if (progTimer) clearInterval(progTimer);
-  scheduledOscs.forEach(o => { try { o.stop(); } catch(e){} });
+
+  if (progTimer) {
+    clearInterval(progTimer);
+    progTimer = null;
+  }
+
+  scheduledOscs.forEach(oscillator => {
+    try {
+      oscillator.stop();
+    } catch (error) {
+      // すでに停止していれば何もしない
+    }
+
+    try {
+      oscillator.disconnect();
+    } catch (error) {
+      // すでに切断されていれば何もしない
+    }
+  });
+
   scheduledOscs = [];
+
   document.getElementById('btnSend').style.display = 'block';
   document.getElementById('btnStopSend').style.display = 'none';
+
+  if (wasTransmitting || completed) {
+    document.getElementById('sendMeta').textContent =
+      completed ? '送信完了' : '送信を停止しました';
+  }
+
+  transmitBits = null;
+  transmitConfig = null;
 }
 
 async function startReceive() {
+  if (isReceiving) return;
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert('このブラウザではマイクを利用できません。HTTPSのページで開いてください。');
+    return;
+  }
+
   try {
     micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false
+      }
     });
-  } catch (e) { alert('マイク許可エラー: ' + e); return; }
+  } catch (error) {
+    alert('マイク許可エラー: ' + error);
+    return;
+  }
 
-  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  if (audioCtx.state === 'suspended') await audioCtx.resume();
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume();
+  }
 
   const source = audioCtx.createMediaStreamSource(micStream);
   const analyser = audioCtx.createAnalyser();
+
   analyser.fftSize = 4096;
-  analyser.smoothingTimeConstant = 0.0;
+  analyser.smoothingTimeConstant = 0;
   source.connect(analyser);
 
   isReceiving = true;
+
   document.getElementById('btnRecv').style.display = 'none';
   document.getElementById('btnStopRecv').style.display = 'block';
-  document.getElementById('recvStatus').textContent = '🎧 開始合図音を待機中...';
+  document.getElementById('recvStatus').textContent =
+    '🎧 開始合図音を待機中...';
 
   const binSize = audioCtx.sampleRate / analyser.fftSize;
   const freqData = new Uint8Array(analyser.frequencyBinCount);
-  let state = 'WAIT_START', syncBaseTime = 0, stepStartTime = 0, receivedBits = [], expectedTotalBits = null, rxStartTime = 0;
-  let cal0Peak = new Array(10).fill(1), cal1Peak = new Array(10).fill(1);
-  let sum0 = new Array(10).fill(0), sum1 = new Array(10).fill(0), sampleCount = 0, silentSteps = 0;
 
-  function getEnergyAt(targetFreq) {
-    const centerBin = Math.round(targetFreq / binSize);
-    let maxVal = 0;
-    for (let b = centerBin - 1; b <= centerBin + 1; b++) {
-      if (b >= 0 && b < freqData.length && freqData[b] > maxVal) maxVal = freqData[b];
+  let state = 'WAIT_START';
+  let syncBaseTime = 0;
+  let stepStartTime = 0;
+  let receivedBits = [];
+  let expectedTotalBits = null;
+  let rxStartTime = 0;
+
+  const cal0Peak = new Array(10).fill(1);
+  const cal1Peak = new Array(10).fill(1);
+  const sum0 = new Array(10).fill(0);
+  const sum1 = new Array(10).fill(0);
+
+  let silentSteps = 0;
+
+  function getEnergyAt(targetFrequency) {
+    const centerBin = Math.round(targetFrequency / binSize);
+    let maxValue = 0;
+
+    for (
+      let bin = centerBin - 1;
+      bin <= centerBin + 1;
+      bin++
+    ) {
+      if (
+        bin >= 0 &&
+        bin < freqData.length &&
+        freqData[bin] > maxValue
+      ) {
+        maxValue = freqData[bin];
+      }
     }
-    return maxVal;
+
+    return maxValue;
   }
 
   const canvas = document.getElementById('spectrumCanvas');
-  const ctx2d = canvas.getContext('2d');
+  const canvasContext = canvas.getContext('2d');
 
   function loop() {
     if (!isReceiving) return;
+
     const cfg = getFreqConfig();
     analyser.getByteFrequencyData(freqData);
 
-    ctx2d.fillStyle = '#111'; ctx2d.fillRect(0, 0, canvas.width, canvas.height);
-    ctx2d.fillStyle = '#00a8e8';
-    const maxBin = Math.min(freqData.length, Math.round(20500 / binSize));
+    canvasContext.fillStyle = '#111';
+    canvasContext.fillRect(0, 0, canvas.width, canvas.height);
+
+    canvasContext.fillStyle = '#00a8e8';
+
+    const maxBin = Math.min(
+      freqData.length,
+      Math.round(20500 / binSize)
+    );
+
     for (let i = 0; i < 200; i++) {
-      const h = (freqData[Math.floor((i / 200) * maxBin)] / 255) * canvas.height;
-      ctx2d.fillRect(i * 2, canvas.height - h, 1.5, h);
+      const dataIndex = Math.floor((i / 200) * maxBin);
+      const height =
+        (freqData[dataIndex] / 255) * canvas.height;
+
+      canvasContext.fillRect(
+        i * 2,
+        canvas.height - height,
+        1.5,
+        height
+      );
     }
-    const thY = canvas.height - (cfg.threshold / 255) * canvas.height;
-    ctx2d.strokeStyle = '#ff4444';
-    ctx2d.beginPath(); ctx2d.moveTo(0, thY); ctx2d.lineTo(canvas.width, thY); ctx2d.stroke();
+
+    const thresholdY =
+      canvas.height - (cfg.threshold / 255) * canvas.height;
+
+    canvasContext.strokeStyle = '#ff4444';
+    canvasContext.beginPath();
+    canvasContext.moveTo(0, thresholdY);
+    canvasContext.lineTo(canvas.width, thresholdY);
+    canvasContext.stroke();
 
     const now = performance.now();
+
     if (state === 'WAIT_START') {
       if (getEnergyAt(cfg.startFreq) > cfg.threshold) {
         state = 'CALIBRATING';
         syncBaseTime = now;
-        cal0Peak.fill(10); cal1Peak.fill(10);
-        document.getElementById('recvStatus').textContent = '🔧 弱チャンネルの自動感度補正中...';
+
+        cal0Peak.fill(10);
+        cal1Peak.fill(10);
+
+        document.getElementById('recvStatus').textContent =
+          '🔧 弱チャンネルの自動感度補正中...';
       }
     } else if (state === 'CALIBRATING') {
-      const el = now - syncBaseTime;
-      // 2.0〜2.9ステップ目：全0音の最大受信レベルを記録
-      if (el >= cfg.durationMs * 2.1 && el <= cfg.durationMs * 2.85) {
-        for (let c = 0; c < cfg.ch; c++) cal0Peak[c] = Math.max(cal0Peak[c], getEnergyAt(cfg.pairs[c][0]));
+      const elapsed = now - syncBaseTime;
+
+      // 2.0〜2.9ステップ目：全0音の受信レベルを記録
+      if (
+        elapsed >= cfg.durationMs * 2.1 &&
+        elapsed <= cfg.durationMs * 2.85
+      ) {
+        for (let channel = 0; channel < cfg.ch; channel++) {
+          cal0Peak[channel] = Math.max(
+            cal0Peak[channel],
+            getEnergyAt(cfg.pairs[channel][0])
+          );
+        }
       }
-      // 3.0〜3.9ステップ目：全1音の最大受信レベルを記録
-      if (el >= cfg.durationMs * 3.1 && el <= cfg.durationMs * 3.85) {
-        for (let c = 0; c < cfg.ch; c++) cal1Peak[c] = Math.max(cal1Peak[c], getEnergyAt(cfg.pairs[c][1]));
+
+      // 3.0〜3.9ステップ目：全1音の受信レベルを記録
+      if (
+        elapsed >= cfg.durationMs * 3.1 &&
+        elapsed <= cfg.durationMs * 3.85
+      ) {
+        for (let channel = 0; channel < cfg.ch; channel++) {
+          cal1Peak[channel] = Math.max(
+            cal1Peak[channel],
+            getEnergyAt(cfg.pairs[channel][1])
+          );
+        }
       }
-      if (el >= cfg.durationMs * 4.0) {
+
+      if (elapsed >= cfg.durationMs * 4) {
         state = 'RECEIVING';
-        stepStartTime = syncBaseTime + cfg.durationMs * 4.0;
+        stepStartTime = syncBaseTime + cfg.durationMs * 4;
         rxStartTime = stepStartTime;
-        sum0.fill(0); sum1.fill(0); sampleCount = 0; silentSteps = 0;
-        document.getElementById('recvStatus').textContent = '📡 補正完了！データ受信中...';
+
+        sum0.fill(0);
+        sum1.fill(0);
+        silentSteps = 0;
+
+        document.getElementById('recvStatus').textContent =
+          '📡 補正完了！データ受信中...';
       }
     } else if (state === 'RECEIVING') {
       const elapsed = now - stepStartTime;
-      if (elapsed >= cfg.durationMs * 0.2 && elapsed <= cfg.durationMs * 0.8) {
-        for (let c = 0; c < cfg.ch; c++) {
-          // 学習した基準ピーク値で割り算（正規化）することで弱いチャンネルの感度を自動増幅！
-          sum0[c] += getEnergyAt(cfg.pairs[c][0]) / cal0Peak[c];
-          sum1[c] += getEnergyAt(cfg.pairs[c][1]) / cal1Peak[c];
+
+      if (
+        elapsed >= cfg.durationMs * 0.2 &&
+        elapsed <= cfg.durationMs * 0.8
+      ) {
+        for (let channel = 0; channel < cfg.ch; channel++) {
+          sum0[channel] +=
+            getEnergyAt(cfg.pairs[channel][0]) /
+            Math.max(1, cal0Peak[channel]);
+
+          sum1[channel] +=
+            getEnergyAt(cfg.pairs[channel][1]) /
+            Math.max(1, cal1Peak[channel]);
         }
-        sampleCount++;
       }
+
       if (elapsed >= cfg.durationMs) {
         let rawEnergy = 0;
-        for (let c = 0; c < cfg.ch; c++) {
-          rawEnergy += getEnergyAt(cfg.pairs[c][0]) + getEnergyAt(cfg.pairs[c][1]);
-          receivedBits.push(sum1[c] > sum0[c] ? 1 : 0);
-        }
-        if (rawEnergy / cfg.ch < cfg.threshold * 0.45 && receivedBits.length >= 48) silentSteps++; else silentSteps = 0;
 
-        sum0.fill(0); sum1.fill(0); sampleCount = 0;
+        for (let channel = 0; channel < cfg.ch; channel++) {
+          rawEnergy +=
+            getEnergyAt(cfg.pairs[channel][0]) +
+            getEnergyAt(cfg.pairs[channel][1]);
+
+          receivedBits.push(
+            sum1[channel] > sum0[channel] ? 1 : 0
+          );
+        }
+
+        if (
+          rawEnergy / cfg.ch < cfg.threshold * 0.45 &&
+          receivedBits.length >= 48
+        ) {
+          silentSteps++;
+        } else {
+          silentSteps = 0;
+        }
+
+        sum0.fill(0);
+        sum1.fill(0);
         stepStartTime += cfg.durationMs;
 
+        // 受信したヘッダーから、期待するデータ全体のビット数を読む
         if (expectedTotalBits === null && receivedBits.length >= 64) {
-          const tmpBytes = bitsToBytes(receivedBits);
-          const mimeLen = tmpBytes[1];
-          if (mimeLen > 0 && mimeLen < 40 && tmpBytes.length >= 2 + mimeLen + 4) {
-            const payloadLen = new DataView(tmpBytes.buffer).getUint32(2 + mimeLen, false);
-            if (payloadLen > 0 && payloadLen < 5000000) expectedTotalBits = (2 + mimeLen + 4 + payloadLen) * 8;
+          const receivedBytes = bitsToBytes(receivedBits);
+
+          if (receivedBytes.length >= 2) {
+            const mimeLength = receivedBytes[1];
+            const headerLength = 2 + mimeLength + 4;
+
+            if (
+              mimeLength > 0 &&
+              mimeLength < 100 &&
+              receivedBytes.length >= headerLength
+            ) {
+              const payloadLength = new DataView(
+                receivedBytes.buffer,
+                receivedBytes.byteOffset,
+                receivedBytes.byteLength
+              ).getUint32(2 + mimeLength, false);
+
+              // 過大なデータ長を誤って受け入れないための上限
+              if (payloadLength <= 5_000_000) {
+                expectedTotalBits = headerLength * 8 + payloadLength * 8;
+              }
+            }
           }
         }
-        document.getElementById('recvStatus').textContent = `📥 受信中: ${receivedBits.length} bits` + (expectedTotalBits ? ` / ${expectedTotalBits} bits` : '');
-        if ((expectedTotalBits !== null && receivedBits.length >= expectedTotalBits) || silentSteps >= 2 || (now - rxStartTime > 30000)) {
-          finishReceive(receivedBits, (now - rxStartTime) / 1000);
+
+        document.getElementById('recvStatus').textContent =
+          `📥 受信中: ${receivedBits.length} bits` +
+          (expectedTotalBits !== null
+            ? ` / ${expectedTotalBits} bits`
+            : '');
+
+        const reachedExpectedLength =
+          expectedTotalBits !== null &&
+          receivedBits.length >= expectedTotalBits;
+
+        const reachedSilenceEnd =
+          expectedTotalBits === null &&
+          receivedBits.length >= 48 &&
+          silentSteps >= 2;
+
+        const timedOut =
+          now - rxStartTime > MAX_RECEIVE_MS;
+
+        if (reachedExpectedLength || reachedSilenceEnd || timedOut) {
+          finishReceive(
+            receivedBits,
+            (now - rxStartTime) / 1000,
+            expectedTotalBits
+          );
           return;
         }
       }
     }
+
     animId = requestAnimationFrame(loop);
   }
+
   loop();
 }
 
-async function finishReceive(rxBits, elapsedSec) {
+async function finishReceive(
+  rxBits,
+  elapsedSec,
+  expectedTotalBits = null
+) {
   stopReceive();
-  document.getElementById('recvStatus').textContent = '✅ 受信完了！';
-  const rxBytes = bitsToBytes(rxBits);
-  const typeCode = rxBytes[0], mimeLen = rxBytes[1];
+
   const previewEl = document.getElementById('previewArea');
+  const rxBytes = bitsToBytes(rxBits);
+
+  document.getElementById('recvStatus').textContent =
+    '受信データを確認中...';
+
+  let receivedPayloadBits = rxBits;
 
   try {
-    const mime = new TextDecoder().decode(rxBytes.slice(2, 2 + mimeLen));
-    const payloadLen = new DataView(rxBytes.buffer).getUint32(2 + mimeLen, false);
-    const payload = rxBytes.slice(2 + mimeLen + 4, 2 + mimeLen + 4 + payloadLen);
-    if (typeCode === 1 || typeCode === 4) previewEl.textContent = new TextDecoder().decode(payload);
-    else if (typeCode === 2) previewEl.innerHTML = `<img src="${URL.createObjectURL(new Blob([payload], { type: mime }))}">`;
-    else if (typeCode === 3) previewEl.innerHTML = `<video src="${URL.createObjectURL(new Blob([payload], { type: mime }))}" controls></video>`;
-    else previewEl.textContent = new TextDecoder().decode(rxBytes);
-  } catch (e) {
-    previewEl.textContent = '復元テキスト: ' + new TextDecoder().decode(rxBytes);
+    if (rxBytes.length < 6) {
+      throw new Error('受信データが短すぎます');
+    }
+
+    const typeCode = rxBytes[0];
+    const mimeLength = rxBytes[1];
+    const headerLength = 2 + mimeLength + 4;
+
+    if (rxBytes.length < headerLength) {
+      throw new Error('ヘッダーが不足しています');
+    }
+
+    const mime = new TextDecoder().decode(
+      rxBytes.slice(2, 2 + mimeLength)
+    );
+
+    const payloadLength = new DataView(
+      rxBytes.buffer,
+      rxBytes.byteOffset,
+      rxBytes.byteLength
+    ).getUint32(2 + mimeLength, false);
+
+    if (payloadLength > 5_000_000) {
+      throw new Error('受信データが上限サイズを超えています');
+    }
+
+    const packetLength = headerLength + payloadLength;
+
+    if (rxBytes.length < packetLength) {
+      throw new Error(
+        `データが途中で終わりました（${rxBytes.length}/${packetLength} Bytes）`
+      );
+    }
+
+    // パケット末尾の余分なビットを比較に含めない
+    receivedPayloadBits = rxBits.slice(0, packetLength * 8);
+
+    const payload = rxBytes.slice(headerLength, packetLength);
+
+    if (typeCode === 1 || typeCode === 4) {
+      previewEl.textContent = new TextDecoder().decode(payload);
+    } else if (typeCode === 2) {
+      const imageUrl = URL.createObjectURL(
+        new Blob([payload], { type: mime })
+      );
+
+      previewEl.replaceChildren();
+
+      const image = document.createElement('img');
+      image.src = imageUrl;
+      image.alt = '受信した画像';
+      previewEl.appendChild(image);
+    } else if (typeCode === 3) {
+      const videoUrl = URL.createObjectURL(
+        new Blob([payload], { type: mime })
+      );
+
+      previewEl.replaceChildren();
+
+      const video = document.createElement('video');
+      video.src = videoUrl;
+      video.controls = true;
+      previewEl.appendChild(video);
+    } else {
+      previewEl.textContent = '未対応のデータ形式です';
+    }
+
+    document.getElementById('recvStatus').textContent =
+      '✅ 受信完了！';
+  } catch (error) {
+    previewEl.textContent =
+      'データを完全に復元できませんでした: ' + error.message;
+
+    document.getElementById('recvStatus').textContent =
+      '⚠️ 受信データが不完全です';
   }
 
-  const refPacket = await buildPacketBytes();
+  // 送信側のデータと受信ビットを比較して一致率を計算
+  const referencePacket = await buildPacketBytes();
   let accuracy = 0;
-  if (refPacket) {
-    const refBits = bytesToBits(refPacket);
+
+  if (referencePacket) {
+    const referenceBits = bytesToBits(referencePacket);
+    const compareLength = Math.max(
+      referenceBits.length,
+      receivedPayloadBits.length
+    );
+
     let matchCount = 0;
-    const compareLen = Math.max(refBits.length, rxBits.length);
-    for (let i = 0; i < compareLen; i++) if (refBits[i] !== undefined && refBits[i] === rxBits[i]) matchCount++;
-    accuracy = (matchCount / compareLen) * 100;
+
+    for (let i = 0; i < compareLength; i++) {
+      if (
+        referenceBits[i] !== undefined &&
+        referenceBits[i] === receivedPayloadBits[i]
+      ) {
+        matchCount++;
+      }
+    }
+
+    accuracy =
+      compareLength > 0
+        ? (matchCount / compareLength) * 100
+        : 0;
   }
-  const bps = rxBits.length / Math.max(0.1, elapsedSec);
+
+  const bitsForSpeed =
+    expectedTotalBits !== null
+      ? Math.min(receivedPayloadBits.length, expectedTotalBits)
+      : receivedPayloadBits.length;
+
+  const bps = bitsForSpeed / Math.max(0.1, elapsedSec);
+  const score = bps * (accuracy / 100);
+
   document.getElementById('resBps').textContent = bps.toFixed(1);
-  document.getElementById('resAcc').textContent = accuracy.toFixed(1) + '%';
-  document.getElementById('resScore').textContent = (bps * (accuracy / 100)).toFixed(1);
+  document.getElementById('resAcc').textContent =
+    accuracy.toFixed(1) + '%';
+  document.getElementById('resScore').textContent =
+    score.toFixed(1);
 }
 
 function stopReceive() {
   isReceiving = false;
-  if (animId) cancelAnimationFrame(animId);
-  if (micStream) micStream.getTracks().forEach(t => t.stop());
+
+  if (animId) {
+    cancelAnimationFrame(animId);
+    animId = null;
+  }
+
+  if (micStream) {
+    micStream.getTracks().forEach(track => track.stop());
+    micStream = null;
+  }
+
   document.getElementById('btnRecv').style.display = 'block';
   document.getElementById('btnStopRecv').style.display = 'none';
 }
